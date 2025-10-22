@@ -18,6 +18,7 @@ from dataclasses import dataclass, asdict
 from enum import Enum
 import ast
 import logging
+import time
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -66,6 +67,41 @@ def get_api_key():
 # Initialize Claude client
 api_key = get_api_key()
 claude_client = anthropic.Anthropic(api_key=api_key) if api_key else None
+
+# Rate limiter to prevent hitting API limits
+class RateLimiter:
+    """Simple rate limiter with exponential backoff"""
+    def __init__(self):
+        self.last_request_time = 0
+        self.min_interval = 1.0  # Minimum seconds between requests
+        self.backoff_time = 0
+
+    async def wait_if_needed(self):
+        """Wait if we need to throttle requests"""
+        current_time = time.time()
+        time_since_last = current_time - self.last_request_time
+
+        # Add backoff time if we're being rate limited
+        wait_time = max(self.min_interval - time_since_last, self.backoff_time)
+
+        if wait_time > 0:
+            logger.info(f"⏱️ Rate limiting: waiting {wait_time:.1f}s before next request")
+            await asyncio.sleep(wait_time)
+
+        self.last_request_time = time.time()
+
+    def increase_backoff(self):
+        """Increase backoff time after rate limit error"""
+        self.backoff_time = min(self.backoff_time + 2, 10)  # Max 10 seconds
+        logger.warning(f"⚠️ Rate limit hit, increasing backoff to {self.backoff_time}s")
+
+    def reset_backoff(self):
+        """Reset backoff after successful request"""
+        if self.backoff_time > 0:
+            logger.info("✅ Backoff reset")
+        self.backoff_time = 0
+
+rate_limiter = RateLimiter()
 
 # ==================== TOOL DEFINITIONS ====================
 
@@ -651,13 +687,25 @@ Use the available tools to gather information before answering. You should:
             while iteration < max_iterations:
                 iteration += 1
 
+                # Apply rate limiting
+                await rate_limiter.wait_if_needed()
+
                 # Call Claude with tools
-                response = claude_client.messages.create(
-                    model="claude-haiku-4-5-20251001",
-                    max_tokens=4000,
-                    tools=api_tools,
-                    messages=messages
-                )
+                try:
+                    response = claude_client.messages.create(
+                        model="claude-haiku-4-5-20251001",
+                        max_tokens=2000,  # Reduced to limit token usage
+                        tools=api_tools,
+                        messages=messages
+                    )
+                    rate_limiter.reset_backoff()
+                except anthropic.RateLimitError as e:
+                    rate_limiter.increase_backoff()
+                    logger.error(f"Rate limit error: {e}")
+                    return f"⚠️ **API Rate Limit Exceeded**\n\nYour query used too many tokens. Please try:\n- Breaking your question into smaller parts\n- Waiting a minute before trying again\n- Using more specific queries\n\nTools used so far: {', '.join(tools_used) if tools_used else 'none'}"
+                except Exception as e:
+                    logger.error(f"API error: {e}")
+                    raise
 
                 # Check if Claude wants to use tools
                 if response.stop_reason == "tool_use":
@@ -679,10 +727,22 @@ Use the available tools to gather information before answering. You should:
                             # Execute the tool
                             result = await self._execute_tool(tool_name, tool_input)
 
-                            # Format result for Claude
+                            # Format result for Claude (truncate large responses to save tokens)
                             if result.success:
+                                data = result.data
+
+                                # Truncate large data to prevent token overflow
+                                if isinstance(data, str) and len(data) > 5000:
+                                    data = data[:5000] + "\n...[truncated for length]"
+                                elif isinstance(data, list) and len(data) > 20:
+                                    data = data[:20] + [{"truncated": f"...and {len(data) - 20} more items"}]
+                                elif isinstance(data, dict):
+                                    # For dict, limit string values
+                                    data = {k: (v[:500] + "..." if isinstance(v, str) and len(v) > 500 else v)
+                                           for k, v in data.items()}
+
                                 tool_result_content = {
-                                    "data": result.data,
+                                    "data": data,
                                     "metadata": result.metadata
                                 }
                             else:
