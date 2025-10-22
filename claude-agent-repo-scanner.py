@@ -12,7 +12,7 @@ import subprocess
 import sys
 import traceback
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Callable, Tuple
+from typing import List, Dict, Any, Optional, Callable
 from datetime import datetime
 from dataclasses import dataclass, asdict
 from enum import Enum
@@ -563,13 +563,50 @@ class ClaudeAgent:
             )
         }
     
-    def _build_tools_description(self) -> str:
-        """Build a description of available tools for Claude"""
-        tools_desc = []
+    def _build_tools_for_api(self) -> List[Dict]:
+        """Build tool definitions for Claude API"""
+        api_tools = []
         for name, tool in self.available_tools.items():
-            params = ", ".join([f"{p['name']}: {p['type']}" for p in tool.parameters])
-            tools_desc.append(f"- {name}({params}): {tool.description}")
-        return "\n".join(tools_desc)
+            # Build parameter schema
+            properties = {}
+            required = []
+
+            for param in tool.parameters:
+                param_name = param["name"]
+                param_type = param["type"]
+
+                # Map types to JSON schema types
+                type_mapping = {
+                    "string": "string",
+                    "integer": "integer",
+                    "boolean": "boolean"
+                }
+
+                properties[param_name] = {
+                    "type": type_mapping.get(param_type, "string"),
+                    "description": param.get("description", f"The {param_name} parameter")
+                }
+
+                if param.get("required", False):
+                    required.append(param_name)
+
+                if "default" in param:
+                    properties[param_name]["default"] = param["default"]
+
+                if "options" in param:
+                    properties[param_name]["enum"] = param["options"]
+
+            api_tools.append({
+                "name": name,
+                "description": tool.description,
+                "input_schema": {
+                    "type": "object",
+                    "properties": properties,
+                    "required": required
+                }
+            })
+
+        return api_tools
     
     async def _execute_tool(self, tool_name: str, parameters: Dict) -> ToolResult:
         """Execute a tool with given parameters"""
@@ -583,192 +620,121 @@ class ClaudeAgent:
         except Exception as e:
             return ToolResult(success=False, data=None, error=str(e))
     
-    def _parse_tool_calls(self, response: str) -> List[Tuple[str, Dict]]:
-        """Parse tool calls from Claude's response"""
-        tool_calls = []
-        
-        # Look for tool calls in the format: TOOL[tool_name](param1=value1, param2=value2)
-        pattern = r'TOOL\[(\w+)\]\((.*?)\)'
-        matches = re.findall(pattern, response)
-        
-        for tool_name, params_str in matches:
-            # Parse parameters
-            parameters = {}
-            if params_str:
-                # Simple parameter parsing (can be improved)
-                param_pairs = params_str.split(',')
-                for pair in param_pairs:
-                    if '=' in pair:
-                        key, value = pair.split('=', 1)
-                        key = key.strip()
-                        value = value.strip().strip('"\'')
-                        
-                        # Try to parse as integer
-                        try:
-                            value = int(value)
-                        except:
-                            pass
-                        
-                        parameters[key] = value
-            
-            tool_calls.append((tool_name, parameters))
-        
-        return tool_calls
-    
     async def process_query(self, query: str) -> str:
-        """Process a user query using tools and Claude"""
-        
+        """Process a user query using tools and Claude with native tool calling"""
+
         if not claude_client:
             return "⚠️ Claude API not configured. Please set your ANTHROPIC_API_KEY."
-        
-        # Build the prompt with tool descriptions
-        tools_desc = self._build_tools_description()
-        
-        prompt = f"""You are an AI agent analyzing a code repository. You have access to these tools:
-
-{tools_desc}
-
-To use a tool, write it in this EXACT format on its own line:
-EXECUTE: tool_name | param1=value1, param2=value2
-
-For example:
-EXECUTE: search_code | query=CREATE TABLE
-EXECUTE: read_file | file_path=models.py
-EXECUTE: analyze_database_schema | file_pattern=*.sql
-
-IMPORTANT: 
-- Always use tools to gather information before answering
-- For database/table questions, use analyze_database_schema
-- For code questions, use search_code or find_definition
-- You can use multiple tools in sequence
-
-User Query: {query}
-
-First, explain what tools you'll use and why, then execute them."""
 
         try:
-            # Initial response from Claude with tool strategy
-            response = claude_client.messages.create(
-                model="claude-haiku-4-5-20251001",
-                max_tokens=2000,
-                messages=[
-                    {"role": "user", "content": prompt}
-                ]
-            )
-            
-            initial_response = response.content[0].text
-            
-            # Parse and execute tool calls with improved regex
-            tool_pattern = r'EXECUTE:\s*(\w+)\s*\|\s*([^\n]*)'
-            tool_calls = re.findall(tool_pattern, initial_response)
-            
-            tool_results = []
-            
-            for tool_name, params_str in tool_calls:
-                # Parse parameters
-                parameters = {}
-                if params_str.strip():
-                    # Split by comma, but respect quotes
-                    param_pairs = re.findall(r'(\w+)\s*=\s*([^,]+?)(?:,|$)', params_str)
-                    for key, value in param_pairs:
-                        # Clean up the value
-                        value = value.strip().strip('"\'')
-                        # Try to convert to appropriate type
-                        if value.isdigit():
-                            value = int(value)
-                        elif value.lower() in ['true', 'false']:
-                            value = value.lower() == 'true'
-                        parameters[key] = value
-                
-                logger.info(f"Executing tool: {tool_name} with params: {parameters}")
-                result = await self._execute_tool(tool_name, parameters)
-                tool_results.append({
-                    "tool": tool_name,
-                    "parameters": parameters,
-                    "result": result
-                })
-            
-            # Build context with tool results
-            context = "=== Tool Execution Results ===\n\n"
-            
-            for tr in tool_results:
-                context += f"**Tool: {tr['tool']}**\n"
-                context += f"Parameters: {tr['parameters']}\n"
-                
-                if tr["result"].success:
-                    # Format the data nicely
-                    data = tr["result"].data
-                    
-                    # Special formatting for database schema
-                    if tr['tool'] == 'analyze_database_schema' and isinstance(data, dict):
-                        if data.get('tables'):
-                            context += "\n**Database Tables Found:**\n"
-                            for table_name, table_info in data['tables'].items():
-                                context += f"\n📊 Table: `{table_name}` (in {table_info.get('file', 'unknown')})\n"
-                                context += "  Columns:\n"
-                                for col in table_info.get('columns', []):
-                                    context += f"    - {col['name']}: {col['type']}\n"
-                        else:
-                            context += "No database tables found.\n"
-                    else:
-                        # General data formatting
-                        data_str = json.dumps(data, indent=2) if isinstance(data, (dict, list)) else str(data)
-                        if len(data_str) > 3000:
-                            data_str = data_str[:3000] + "\n...[truncated]"
-                        context += f"Result:\n```json\n{data_str}\n```\n"
-                    
-                    if tr["result"].metadata:
-                        context += f"Metadata: {tr['result'].metadata}\n"
+            # Build tools for API
+            api_tools = self._build_tools_for_api()
+
+            # Conversation messages
+            messages = [
+                {
+                    "role": "user",
+                    "content": f"""Analyze the code repository to answer this question: {query}
+
+Use the available tools to gather information before answering. You should:
+1. Use appropriate tools to find relevant information
+2. Call multiple tools if needed to get complete information
+3. Provide a comprehensive answer based on the tool results"""
+                }
+            ]
+
+            # Track tool usage for user display
+            tools_used = []
+            max_iterations = 10  # Prevent infinite loops
+            iteration = 0
+
+            while iteration < max_iterations:
+                iteration += 1
+
+                # Call Claude with tools
+                response = claude_client.messages.create(
+                    model="claude-haiku-4-5-20251001",
+                    max_tokens=4000,
+                    tools=api_tools,
+                    messages=messages
+                )
+
+                # Check if Claude wants to use tools
+                if response.stop_reason == "tool_use":
+                    # Process all tool calls in this response
+                    assistant_content = []
+                    tool_results_content = []
+
+                    for content_block in response.content:
+                        if content_block.type == "text":
+                            assistant_content.append(content_block)
+                        elif content_block.type == "tool_use":
+                            tool_name = content_block.name
+                            tool_input = content_block.input
+                            tool_id = content_block.id
+
+                            logger.info(f"🔧 Claude is using tool: {tool_name} with input: {tool_input}")
+                            tools_used.append(tool_name)
+
+                            # Execute the tool
+                            result = await self._execute_tool(tool_name, tool_input)
+
+                            # Format result for Claude
+                            if result.success:
+                                tool_result_content = {
+                                    "data": result.data,
+                                    "metadata": result.metadata
+                                }
+                            else:
+                                tool_result_content = {
+                                    "error": result.error
+                                }
+
+                            tool_results_content.append({
+                                "type": "tool_result",
+                                "tool_use_id": tool_id,
+                                "content": json.dumps(tool_result_content, default=str)
+                            })
+
+                            assistant_content.append(content_block)
+
+                    # Add assistant's response and tool results to conversation
+                    messages.append({
+                        "role": "assistant",
+                        "content": assistant_content
+                    })
+
+                    messages.append({
+                        "role": "user",
+                        "content": tool_results_content
+                    })
+
+                    # Continue the loop to get Claude's next response
+                    continue
+
+                elif response.stop_reason == "end_turn":
+                    # Claude is done, extract final answer
+                    final_text = ""
+                    for content_block in response.content:
+                        if content_block.type == "text":
+                            final_text += content_block.text
+
+                    # Prepend tool usage info if tools were used
+                    if tools_used:
+                        unique_tools = list(dict.fromkeys(tools_used))  # Remove duplicates, preserve order
+                        tools_str = ", ".join(unique_tools)
+                        final_text = f"🔧 **Tools used:** {tools_str}\n\n{final_text}"
+
+                    return final_text
                 else:
-                    context += f"Error: {tr['result'].error}\n"
-                
-                context += "\n---\n\n"
-            
-            # If no tools were executed, try to help Claude understand
-            if not tool_results:
-                context = """No tools were executed. Let me try to help you use the tools properly.
+                    # Unexpected stop reason
+                    return f"⚠️ Unexpected response from Claude (stop_reason: {response.stop_reason})"
 
-For your query about tables/columns, you should use:
-EXECUTE: analyze_database_schema | file_pattern=*.sql
+            return "⚠️ Maximum tool iterations reached. The agent may be stuck in a loop."
 
-Or to search for specific patterns:
-EXECUTE: search_code | query=CREATE TABLE
-
-Please let me rephrase your question with proper tool usage."""
-            
-            # Final analysis with tool results
-            final_prompt = f"""Based on the tool results below, provide a comprehensive answer to the user's query.
-
-Original User Query: {query}
-
-{context}
-
-Instructions:
-1. If asking about database tables/columns, list them clearly with all columns
-2. Include specific file references and line numbers where relevant
-3. Format code examples properly
-4. If no relevant information was found, suggest alternative searches
-
-Provide a clear, detailed answer using the information gathered from the tools."""
-
-            final_response = claude_client.messages.create(
-                model="claude-haiku-4-5-20251001",
-                max_tokens=4000,
-                messages=[
-                    {"role": "user", "content": final_prompt}
-                ]
-            )
-            
-            # Prepend tool usage info if tools were used
-            result_text = final_response.content[0].text
-            if tool_results:
-                tools_used = ", ".join([tr['tool'] for tr in tool_results])
-                result_text = f"🔧 **Tools used:** {tools_used}\n\n{result_text}"
-            
-            return result_text
-            
         except Exception as e:
             logger.error(f"Agent error: {e}")
+            logger.error(traceback.format_exc())
             return f"❌ Error during analysis: {str(e)}"
 
 # ==================== WEB SERVER ====================
