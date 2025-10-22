@@ -450,6 +450,8 @@ class RepositoryTools:
             )
         except Exception as e:
             return ToolResult(success=False, data=None, error=str(e))
+
+    async def get_dependencies(self) -> ToolResult:
         """Extract project dependencies from config files"""
         try:
             dependencies = {
@@ -477,42 +479,6 @@ class RepositoryTools:
                 success=True,
                 data=dependencies,
                 metadata={"found_configs": []}
-            )
-        except Exception as e:
-            return ToolResult(success=False, data=None, error=str(e))
-    
-    async def get_file_tree(self, max_depth: int = 3) -> ToolResult:
-        """Get a tree structure of the repository"""
-        try:
-            def build_tree(path: Path, current_depth: int = 0) -> Dict:
-                if current_depth >= max_depth:
-                    return {}
-                
-                tree = {}
-                try:
-                    for item in sorted(path.iterdir()):
-                        if item.name.startswith('.'):
-                            continue
-                        if item.name in self.ignored_dirs:
-                            continue
-                            
-                        if item.is_dir():
-                            subtree = build_tree(item, current_depth + 1)
-                            if subtree:  # Only include non-empty directories
-                                tree[item.name] = subtree
-                        elif item.is_file():
-                            tree[item.name] = {"type": "file", "size": item.stat().st_size}
-                except PermissionError:
-                    pass
-                
-                return tree
-            
-            file_tree = build_tree(self.repo_path)
-            
-            return ToolResult(
-                success=True,
-                data=file_tree,
-                metadata={"max_depth": max_depth}
             )
         except Exception as e:
             return ToolResult(success=False, data=None, error=str(e))
