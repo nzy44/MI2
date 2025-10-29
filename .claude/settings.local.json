@@ -1,7 +1,9 @@
 {
   "permissions": {
     "allow": [
-      "Bash(python -m py_compile:*)"
+      "Bash(python -m py_compile:*)",
+      "Bash(dir \"C:\\Users\\artisd\\source\\repos\\AB5\\AB5Database\\AB5Database\\Tables\" /b)",
+      "Read(//c/Users/artisd/source/repos/AB5/**)"
     ],
     "deny": [],
     "ask": []

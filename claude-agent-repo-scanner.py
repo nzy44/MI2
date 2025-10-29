@@ -149,48 +149,41 @@ class RepositoryTools:
         """Build list of allowed paths based on selected projects"""
         allowed = []
 
-        # Map project names to actual directory paths
-        project_mappings = {
-            "client": {
-                "AB3exe": "Client/AB3exe",
-                "AB4Dashboard": "Client/AB4Dashboard",
-                "AB4PatientList": "Client/AB4PatientList",
-                "AB4Documents": "Client/AB4Documents",
-                "AB4Prescriptions": "Client/AB4Prescriptions",
-                "AB4Laboratory": "Client/AB4Laboratory",
-                "AB4Emergency": "Client/AB4Emergency",
-                "AB4Operations": "Client/AB4Operations",
-                "AB4BloodBank": "Client/AB4BloodBank",
-            },
-            "database": {
-                "AB5Database": "AB5Database/AB5Database",
-                "Tables": "AB5Database/AB5Database/Tables",
-                "StoredProcedures": "AB5Database/AB5Database/StoredProcedures",
-                "Views": "AB5Database/AB5Database/Views",
-                "Functions": "AB5Database/AB5Database/Functions",
-            },
-            "businessLogic": {
-                "PatientManagement": "BusinessLogic/PatientManagement",
-                "LaboratoryLogic": "BusinessLogic/Laboratory",
-                "DocumentManagement": "BusinessLogic/Documents",
-                "AuthenticationLogic": "BusinessLogic/Authentication",
-                "PrescriptionManagement": "BusinessLogic/Prescriptions",
-                "EmergencyLogic": "BusinessLogic/Emergency",
-                "OperationsLogic": "BusinessLogic/Operations",
-                "BloodBankLogic": "BusinessLogic/BloodBank",
-            }
-        }
-
-        # Build allowed paths based on selections
+        # Build allowed paths directly from selected project data
+        # Each selected project should have format: {"name": "...", "path": "...", "display": "..."}
         for category, projects in self.selected_projects.items():
-            if category in project_mappings:
-                for project in projects:
-                    if project in project_mappings[category]:
-                        path = self.repo_path / project_mappings[category][project]
-                        if path.exists():
-                            allowed.append(path)
+            for project in projects:
+                if isinstance(project, dict) and "path" in project:
+                    # New format: project is a dict with path
+                    path = self.repo_path / project["path"]
+                elif isinstance(project, str):
+                    # Old format: project is just a string name
+                    # Try to find it (backward compatibility)
+                    path = self._find_project_path(category, project)
+                else:
+                    continue
+
+                if path and path.exists():
+                    allowed.append(path)
+                    logger.debug(f"Added allowed path: {path}")
 
         return allowed
+
+    def _find_project_path(self, category: str, project_name: str) -> Optional[Path]:
+        """Find project path for backward compatibility with string selections"""
+        # Try common patterns
+        patterns = [
+            f"Client/{project_name}",
+            f"BusinessLogic/{project_name}",
+            f"AB5Database/AB5Database/{project_name}",
+        ]
+
+        for pattern in patterns:
+            path = self.repo_path / pattern
+            if path.exists():
+                return path
+
+        return None
 
     def _is_path_allowed(self, path: Path) -> bool:
         """Check if a path is within allowed project directories"""
@@ -208,11 +201,12 @@ class RepositoryTools:
 
         return False
 
-    async def list_files(self, pattern: str = "*", max_files: int = 100) -> ToolResult:
-        """List files in the repository matching a pattern"""
+    async def list_files(self, pattern: str = "*", max_files: int = 30) -> ToolResult:
+        """List files in the repository matching a pattern (OPTIMIZED)"""
         try:
             files = []
             count = 0
+            max_files = min(max_files, 30)  # Force max 30 files
 
             for file_path in self.repo_path.rglob(pattern):
                 # Skip ignored directories
@@ -225,16 +219,20 @@ class RepositoryTools:
 
                 if file_path.is_file() and count < max_files:
                     files.append({
-                        "path": str(file_path.relative_to(self.repo_path)),
-                        "size": file_path.stat().st_size,
-                        "extension": file_path.suffix
+                        "name": file_path.name,  # Just filename, not full path
+                        "dir": file_path.parent.name,  # Just parent dir
+                        "ext": file_path.suffix
                     })
                     count += 1
-            
+
             return ToolResult(
                 success=True,
                 data=files,
-                metadata={"total_found": len(files), "pattern": pattern}
+                metadata={
+                    "found": len(files),
+                    "pattern": pattern,
+                    "note": f"Limited to {max_files} files"
+                }
             )
         except Exception as e:
             return ToolResult(success=False, data=None, error=str(e))
@@ -303,11 +301,12 @@ class RepositoryTools:
             return ToolResult(success=False, data=None, error=str(e))
     
     async def search_code(self, query: str, file_pattern: str = "*") -> ToolResult:
-        """Search for code patterns across files"""
+        """Search for code patterns across files (OPTIMIZED)"""
         try:
-            logger.info(f"Searching for code pattern: {query} in files matching: {file_pattern}")
+            logger.info(f"OPTIMIZED code search: {query} in {file_pattern}")
             results = []
             files_searched = 0
+
             # Don't escape the query - allow regex patterns
             try:
                 search_pattern = re.compile(query, re.IGNORECASE)
@@ -325,9 +324,14 @@ class RepositoryTools:
 
                 if file_path.is_file():
                     files_searched += 1
-                    # Limit to 200 files to prevent timeout
-                    if files_searched > 200:
-                        logger.warning("Reached file limit (200) for code search")
+                    # DRASTICALLY REDUCED: Limit to 50 files to save tokens
+                    if files_searched > 50:
+                        logger.warning("Reached file limit (50) for code search")
+                        break
+
+                    # STOP EARLY if we found enough results
+                    if len(results) >= 10:
+                        logger.info(f"Found 10 results, stopping search early")
                         break
                     try:
                         content = file_path.read_text(encoding='utf-8', errors='ignore')
@@ -335,26 +339,33 @@ class RepositoryTools:
                         
                         for line_num, line in enumerate(lines, 1):
                             if search_pattern.search(line):
+                                # REDUCED CONTEXT: Only +/- 1 line instead of 3
+                                context_lines = lines[max(0, line_num-1):min(len(lines), line_num+2)]
                                 results.append({
-                                    "file": str(file_path.relative_to(self.repo_path)),
+                                    "file": file_path.name,  # Just filename, not full path
                                     "line": line_num,
-                                    "content": line.strip(),
-                                    "context": '\n'.join(lines[max(0, line_num-3):min(len(lines), line_num+2)])
+                                    "match": line.strip()[:200],  # Truncate long lines
+                                    "context": '\n'.join(l.strip()[:150] for l in context_lines)  # Truncate context
                                 })
+
+                                # Stop if we have enough from this file
+                                if len(results) >= 10:
+                                    break
                     except Exception as e:
-                        logger.debug(f"Error reading file {file_path}: {e}")
+                        logger.debug(f"Error reading file {file_path.name}: {e}")
                         continue
 
-            logger.info(f"Code search complete: {len(results)} matches found in {files_searched} files")
+            logger.info(f"Code search complete: {len(results)} matches in {files_searched} files")
 
             return ToolResult(
                 success=True,
-                data=results[:50],  # Limit to 50 results
+                data=results[:10],  # REDUCED from 50 to 10 max results
                 metadata={
                     "query": query,
                     "total_matches": len(results),
                     "files_searched": files_searched,
-                    "showing": min(len(results), 50)
+                    "showing": min(len(results), 10),
+                    "note": "Limited to 10 results for token efficiency"
                 }
             )
         except Exception as e:
@@ -500,44 +511,146 @@ class RepositoryTools:
         except Exception as e:
             return ToolResult(success=False, data=None, error=str(e))
     
-    async def analyze_database_schema(self, file_pattern: str = "*.sql") -> ToolResult:
-        """Analyze database schema files for tables and columns"""
+    async def analyze_database_schema(self, file_pattern: str = "*.sql", lightweight: bool = True) -> ToolResult:
+        """Analyze database schema files for tables and columns (optimized for token efficiency)"""
         try:
-            logger.info(f"Starting database schema analysis with pattern: {file_pattern}")
+            logger.info(f"Starting OPTIMIZED database schema analysis")
             schema_info = {
-                "tables": {},
-                "views": [],
-                "indexes": [],
-                "migrations": []
+                "tables": [],  # Changed to simple list for lightweight mode
+                "table_count": 0
             }
 
-            # Patterns for SQL table definitions
-            table_pattern = re.compile(r'CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["`]?(\w+)["`]?\s*\((.*?)\);', re.IGNORECASE | re.DOTALL)
-            column_pattern = re.compile(r'["`]?(\w+)["`]?\s+(\w+(?:\([^)]+\))?)[^,]*', re.IGNORECASE)
+            # SQL Server patterns with brackets: CREATE TABLE [schema].[tablename]
+            table_pattern = re.compile(
+                r'CREATE\s+TABLE\s+(?:\[?\w+\]?\.)?\[?(\w+)\]?\s*\(',
+                re.IGNORECASE
+            )
+
+            # For full mode: extract columns
+            column_pattern = re.compile(
+                r'\[(\w+)\]\s+(\w+(?:\s*\([^)]+\))?)',
+                re.IGNORECASE
+            )
 
             file_count = 0
-            for file_path in self.repo_path.rglob(file_pattern):
-                if any(ignored in file_path.parts for ignored in self.ignored_dirs):
+            search_paths = [
+                "AB5Database/AB5Database/AB3/Tables",
+                "AB5Database/AB5Audit/dbo/Tables",
+                "AB5Database/AB5Database/dbo/Tables"
+            ]
+
+            # Only search in Tables folders for efficiency
+            for search_path in search_paths:
+                tables_dir = self.repo_path / search_path
+                if not tables_dir.exists():
                     continue
 
-                # Filter by allowed paths
-                if not self._is_path_allowed(file_path):
-                    continue
-
-                if file_path.is_file():
-                    file_count += 1
-                    if file_count > 100:  # Limit to 100 files to prevent timeout
-                        logger.warning(f"Reached file limit (100) for database schema analysis")
+                for file_path in tables_dir.glob("*.sql"):
+                    if file_count >= 30:  # DRASTICALLY reduced from 100
+                        logger.warning(f"Reached file limit (30) for database schema analysis")
                         break
+
+                    # Filter by allowed paths
+                    if not self._is_path_allowed(file_path):
+                        continue
+
+                    file_count += 1
                     try:
                         content = file_path.read_text(encoding='utf-8', errors='ignore')
-                        
-                        # Find all CREATE TABLE statements
-                        tables = table_pattern.findall(content)
-                        for table_name, table_def in tables:
+
+                        # Find CREATE TABLE statements
+                        match = table_pattern.search(content)
+                        if match:
+                            table_name = match.group(1)
+
+                            if lightweight:
+                                # LIGHTWEIGHT MODE: Just table name and first 5 columns
+                                columns = []
+                                for col_match in list(column_pattern.finditer(content))[:5]:
+                                    columns.append(f"{col_match.group(1)} {col_match.group(2)}")
+
+                                schema_info["tables"].append({
+                                    "name": table_name,
+                                    "sample_columns": columns,  # Only first 5
+                                    "file": file_path.name
+                                })
+                            else:
+                                # FULL MODE: All columns
+                                columns = []
+                                for col_match in column_pattern.finditer(content):
+                                    col_name = col_match.group(1)
+                                    col_type = col_match.group(2)
+                                    if col_name.upper() not in ['PRIMARY', 'FOREIGN', 'UNIQUE', 'INDEX', 'KEY', 'CONSTRAINT']:
+                                        columns.append(f"{col_name} {col_type}")
+
+                                schema_info["tables"].append({
+                                    "name": table_name,
+                                    "columns": columns,
+                                    "file": file_path.name
+                                })
+
+                            schema_info["table_count"] += 1
+
+                    except Exception as e:
+                        logger.debug(f"Error reading file {file_path.name}: {e}")
+                        continue
+
+            logger.info(f"Database schema analysis complete: {schema_info['table_count']} tables found")
+
+            # AGGRESSIVE LIMIT: Max 20 tables to prevent token overflow
+            if len(schema_info["tables"]) > 20:
+                logger.warning(f"Limiting results to 20 tables (found {len(schema_info['tables'])})")
+                schema_info["tables"] = schema_info["tables"][:20]
+                schema_info["note"] = f"Showing first 20 of {schema_info['table_count']} tables. Use more specific search."
+
+            return ToolResult(
+                success=True,
+                data=schema_info,
+                metadata={
+                    "total_tables": schema_info["table_count"],
+                    "files_scanned": file_count,
+                    "mode": "lightweight" if lightweight else "full"
+                }
+            )
+        except Exception as e:
+            logger.error(f"Database schema analysis error: {e}")
+            return ToolResult(success=False, data=None, error=str(e))
+
+    async def find_table(self, table_name: str) -> ToolResult:
+        """Find a specific database table and return its columns (MOST EFFICIENT for single table queries)"""
+        try:
+            logger.info(f"Finding specific table: {table_name}")
+
+            # SQL Server pattern for CREATE TABLE
+            table_pattern = re.compile(
+                rf'CREATE\s+TABLE\s+(?:\[?\w+\]?\.)?\[?{re.escape(table_name)}\]?\s*\(',
+                re.IGNORECASE
+            )
+            column_pattern = re.compile(r'\[(\w+)\]\s+(\w+(?:\s*\([^)]+\))?)', re.IGNORECASE)
+
+            search_paths = [
+                "AB5Database/AB5Database/AB3/Tables",
+                "AB5Database/AB5Audit/dbo/Tables",
+                "AB5Database/AB5Database/dbo/Tables"
+            ]
+
+            for search_path in search_paths:
+                tables_dir = self.repo_path / search_path
+                if not tables_dir.exists():
+                    continue
+
+                # Look for files that might contain this table
+                for file_path in tables_dir.glob(f"*{table_name}*.sql"):
+                    if not self._is_path_allowed(file_path):
+                        continue
+
+                    try:
+                        content = file_path.read_text(encoding='utf-8', errors='ignore')
+
+                        if table_pattern.search(content):
+                            # Found the table!
                             columns = []
-                            # Parse columns from table definition
-                            for col_match in column_pattern.finditer(table_def):
+                            for col_match in column_pattern.finditer(content):
                                 col_name = col_match.group(1)
                                 col_type = col_match.group(2)
                                 if col_name.upper() not in ['PRIMARY', 'FOREIGN', 'UNIQUE', 'INDEX', 'KEY', 'CONSTRAINT']:
@@ -545,71 +658,30 @@ class RepositoryTools:
                                         "name": col_name,
                                         "type": col_type
                                     })
-                            
-                            schema_info["tables"][table_name] = {
-                                "columns": columns,
-                                "file": str(file_path.relative_to(self.repo_path))
-                            }
-                        
-                        # Check for migrations
-                        if 'migration' in file_path.name.lower():
-                            schema_info["migrations"].append(str(file_path.relative_to(self.repo_path)))
+
+                            logger.info(f"Found table {table_name} with {len(columns)} columns")
+
+                            return ToolResult(
+                                success=True,
+                                data={
+                                    "table": table_name,
+                                    "columns": columns,
+                                    "file": file_path.name
+                                },
+                                metadata={"column_count": len(columns)}
+                            )
                     except Exception as e:
-                        logger.warning(f"Error reading file {file_path}: {e}")
+                        logger.debug(f"Error reading {file_path.name}: {e}")
                         continue
 
-            logger.info(f"Found {len(schema_info['tables'])} tables so far from SQL files")
-
-            # Also check for ORM model definitions (Python/Django/SQLAlchemy)
-            for file_path in self.repo_path.rglob("models.py"):
-                if not self._is_path_allowed(file_path):
-                    continue
-                try:
-                    content = file_path.read_text(encoding='utf-8', errors='ignore')
-                    
-                    # Django model pattern
-                    django_model = re.compile(r'class\s+(\w+)\(.*Model.*\):(.*?)(?=class|\Z)', re.DOTALL)
-                    field_pattern = re.compile(r'(\w+)\s*=\s*models\.(\w+Field)\(')
-                    
-                    for model_match in django_model.finditer(content):
-                        model_name = model_match.group(1)
-                        model_body = model_match.group(2)
-                        
-                        columns = []
-                        for field_match in field_pattern.finditer(model_body):
-                            columns.append({
-                                "name": field_match.group(1),
-                                "type": field_match.group(2)
-                            })
-                        
-                        if columns:
-                            schema_info["tables"][model_name] = {
-                                "columns": columns,
-                                "file": str(file_path.relative_to(self.repo_path)),
-                                "type": "Django Model"
-                            }
-                except Exception as e:
-                    logger.warning(f"Error reading models file {file_path}: {e}")
-                    continue
-
-            # Limit the number of tables returned to prevent token overflow
-            if len(schema_info["tables"]) > 50:
-                logger.warning(f"Limiting database schema results to 50 tables (found {len(schema_info['tables'])})")
-                # Keep only first 50 tables
-                schema_info["tables"] = dict(list(schema_info["tables"].items())[:50])
-
-            logger.info(f"Database schema analysis complete: {len(schema_info['tables'])} tables")
-
+            # Not found
             return ToolResult(
-                success=True,
-                data=schema_info,
-                metadata={
-                    "total_tables": len(schema_info["tables"]),
-                    "files_scanned": file_count
-                }
+                success=False,
+                data=None,
+                error=f"Table '{table_name}' not found in database schema"
             )
         except Exception as e:
-            logger.error(f"Database schema analysis error: {e}")
+            logger.error(f"Error finding table: {e}")
             return ToolResult(success=False, data=None, error=str(e))
 
     async def get_dependencies(self) -> ToolResult:
@@ -709,11 +781,19 @@ class ClaudeAgent:
             ),
             "analyze_database_schema": AgentTool(
                 name="analyze_database_schema",
-                description="Analyze database schema, tables, and columns from SQL files or ORM models",
+                description="List all available database tables (use this to browse). Returns max 20 tables. For specific table details, use find_table instead.",
                 parameters=[
                     {"name": "file_pattern", "type": "string", "default": "*.sql"}
                 ],
                 handler=self.tools.analyze_database_schema
+            ),
+            "find_table": AgentTool(
+                name="find_table",
+                description="Find a SPECIFIC table by name and get ALL its columns. MOST EFFICIENT for questions about a specific table (e.g., 'show columns from patient table'). Use this when the user asks about a specific table.",
+                parameters=[
+                    {"name": "table_name", "type": "string", "required": True, "description": "The exact table name to find (e.g., 'C1_PATIENT_t' or 'PATIENT')"}
+                ],
+                handler=self.tools.find_table
             ),
             "get_dependencies": AgentTool(
                 name="get_dependencies",
@@ -808,29 +888,31 @@ class ClaudeAgent:
             messages = [
                 {
                     "role": "user",
-                    "content": f"""Analyze the code repository to answer this question: {query}
+                    "content": f"""Answer this question about the code repository: {query}
 
-**IMPORTANT**: You have a maximum of 5 tool calls to answer this question. Be efficient!
+**CRITICAL RULES**:
+- Maximum 3 tool calls - be VERY selective!
+- Stop after getting useful information - don't over-search
 
-Guidelines:
-1. Use the most appropriate tool(s) to find the information
-2. For database queries, use analyze_database_schema first
-3. For code search, be specific with your search terms
-4. Provide an answer based on the tool results - don't keep searching indefinitely
-5. If you can't find something after 2-3 tools, say so and provide what you did find
+**TOOL SELECTION GUIDE** (choose the MOST EFFICIENT one):
+- find_table: For questions about A SPECIFIC TABLE (e.g., "show columns from X table"). USE THIS FIRST for table questions!
+- analyze_database_schema: Only to LIST all tables, not for specific table details
+- search_code: Search for code patterns (limit: 10 results)
+- read_file: Read one specific file
+- list_files: Find files (limit: 30 files)
 
-Available tools and when to use them:
-- analyze_database_schema: Find database tables and columns
-- search_code: Search for specific code patterns or text
-- read_file: Read a specific file you already know about
-- list_files: Find files matching a pattern
-- find_definition: Find where functions/classes are defined"""
+**For database questions**:
+1. If asking about a SPECIFIC table → use find_table with table name
+2. If asking "what tables exist" → use analyze_database_schema
+3. Do NOT use both tools for the same question!
+
+Answer based on what you find - even if incomplete. Users prefer quick partial answers over exhaustive searches."""
                 }
             ]
 
             # Track tool usage for user display
             tools_used = []
-            max_iterations = 5  # Reduced to prevent getting stuck
+            max_iterations = 3  # DRASTICALLY reduced for token efficiency
             iteration = 0
 
             while iteration < max_iterations:
@@ -847,8 +929,8 @@ Available tools and when to use them:
                 # Call Claude with tools
                 try:
                     response = claude_client.messages.create(
-                        model="claude-haiku-4-5-20251001",
-                        max_tokens=2000,  # Reduced to limit token usage
+                        model="claude-3-5-haiku-20241022",  # Using cheaper Haiku model
+                        max_tokens=1024,  # DRASTICALLY REDUCED from 2000 to save tokens
                         tools=api_tools,
                         messages=messages
                     )
@@ -896,19 +978,32 @@ Available tools and when to use them:
                             # Execute the tool
                             result = await self._execute_tool(tool_name, tool_input)
 
-                            # Format result for Claude (truncate large responses to save tokens)
+                            # AGGRESSIVE truncation for Claude (save tokens!)
                             if result.success:
                                 data = result.data
 
-                                # Truncate large data to prevent token overflow
-                                if isinstance(data, str) and len(data) > 5000:
-                                    data = data[:5000] + "\n...[truncated for length]"
-                                elif isinstance(data, list) and len(data) > 20:
-                                    data = data[:20] + [{"truncated": f"...and {len(data) - 20} more items"}]
+                                # MUCH MORE AGGRESSIVE truncation
+                                if isinstance(data, str):
+                                    # Strings: max 2000 chars (reduced from 5000)
+                                    if len(data) > 2000:
+                                        data = data[:2000] + "\n...[truncated]"
+                                elif isinstance(data, list):
+                                    # Lists: max 8 items (reduced from 20)
+                                    if len(data) > 8:
+                                        data = data[:8] + [{"note": f"...{len(data) - 8} more items hidden"}]
+                                    # Also truncate long strings in list items
+                                    for i, item in enumerate(data):
+                                        if isinstance(item, dict):
+                                            for k, v in item.items():
+                                                if isinstance(v, str) and len(v) > 300:
+                                                    item[k] = v[:300] + "..."
                                 elif isinstance(data, dict):
-                                    # For dict, limit string values
-                                    data = {k: (v[:500] + "..." if isinstance(v, str) and len(v) > 500 else v)
-                                           for k, v in data.items()}
+                                    # Dicts: limit string values to 300 chars
+                                    for k, v in list(data.items()):
+                                        if isinstance(v, str) and len(v) > 300:
+                                            data[k] = v[:300] + "..."
+                                        elif isinstance(v, list) and len(v) > 8:
+                                            data[k] = v[:8]
 
                                 tool_result_content = {
                                     "data": data,
@@ -962,12 +1057,12 @@ Available tools and when to use them:
 
             # Reached max iterations
             logger.warning(f"Maximum iterations ({max_iterations}) reached. Tools used: {tools_used}")
-            final_message = f"⚠️ The query took too many steps to complete (max {max_iterations} iterations).\n\n"
+            final_message = f"⚠️ Query reached the {max_iterations}-tool limit for token efficiency.\n\n"
             final_message += f"Tools used: {', '.join(set(tools_used))}\n\n"
-            final_message += "Try:\n"
-            final_message += "- Asking a more specific question\n"
-            final_message += "- Selecting fewer projects in the context filter\n"
-            final_message += "- Breaking your question into smaller parts"
+            final_message += "To get better results:\n"
+            final_message += "- Ask a more specific question (e.g., 'show columns from PATIENT table' instead of 'show all tables')\n"
+            final_message += "- Select fewer projects in the context filter\n"
+            final_message += "- Break complex questions into smaller parts"
             return final_message
 
         except Exception as e:
@@ -1032,6 +1127,54 @@ class ConnectionManager:
             'message': 'Query cancellation requested'
         })
     
+    def discover_repository_structure(self, repo_path: str) -> dict:
+        """Dynamically discover the actual repository structure"""
+        base_path = Path(repo_path)
+        structure = {
+            "client": [],
+            "businessLogic": [],
+            "database": []
+        }
+
+        # Discover Client projects
+        client_path = base_path / "Client"
+        if client_path.exists():
+            for item in sorted(client_path.iterdir()):
+                if item.is_dir() and not item.name.startswith('.'):
+                    structure["client"].append({
+                        "name": item.name,
+                        "path": f"Client/{item.name}",
+                        "display": item.name
+                    })
+
+        # Discover BusinessLogic projects
+        bl_path = base_path / "BusinessLogic"
+        if bl_path.exists():
+            for item in sorted(bl_path.iterdir()):
+                if item.is_dir() and not item.name.startswith('.') and item.name != "packages":
+                    structure["businessLogic"].append({
+                        "name": item.name,
+                        "path": f"BusinessLogic/{item.name}",
+                        "display": item.name
+                    })
+
+        # Discover Database structure (schemas)
+        db_path = base_path / "AB5Database" / "AB5Database"
+        if db_path.exists():
+            for schema in sorted(db_path.iterdir()):
+                if schema.is_dir() and not schema.name.startswith('.') and schema.name not in ["bin", "obj", "packages"]:
+                    # Check for Tables, Views, Stored Procedures, Functions
+                    for subitem in ["Tables", "Views", "Stored Procedures", "Functions"]:
+                        sub_path = schema / subitem
+                        if sub_path.exists():
+                            structure["database"].append({
+                                "name": f"{schema.name}_{subitem.replace(' ', '')}",
+                                "path": f"AB5Database/AB5Database/{schema.name}/{subitem}",
+                                "display": f"{schema.name} / {subitem}"
+                            })
+
+        return structure
+
     async def initialize_agent(self, websocket: WebSocket, message: dict):
         """Initialize an agent for a repository"""
         repo_path = message.get('repo_path')
@@ -1051,14 +1194,12 @@ class ConnectionManager:
         # Get initial structure
         structure = await agent.tools.analyze_structure()
 
-        # Build project structure information
-        project_structure = {
-            "client": ["AB3exe", "AB4Dashboard", "AB4PatientList", "AB4Documents", "AB4Prescriptions",
-                      "AB4Laboratory", "AB4Emergency", "AB4Operations", "AB4BloodBank"],
-            "database": ["AB5Database", "Tables", "StoredProcedures", "Views", "Functions"],
-            "businessLogic": ["PatientManagement", "LaboratoryLogic", "DocumentManagement", "AuthenticationLogic",
-                            "PrescriptionManagement", "EmergencyLogic", "OperationsLogic", "BloodBankLogic"]
-        }
+        # DYNAMICALLY discover project structure
+        project_structure = self.discover_repository_structure(repo_path)
+
+        logger.info(f"Discovered structure: {len(project_structure['client'])} client projects, "
+                   f"{len(project_structure['businessLogic'])} business logic projects, "
+                   f"{len(project_structure['database'])} database items")
 
         await self.send_json(websocket, {
             'type': 'initialized',
