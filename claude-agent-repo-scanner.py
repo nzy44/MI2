@@ -359,13 +359,13 @@ class RepositoryTools:
 
             return ToolResult(
                 success=True,
-                data=results[:10],  # REDUCED from 50 to 10 max results
+                data=results[:15],  # Up to 15 results (balanced)
                 metadata={
                     "query": query,
                     "total_matches": len(results),
                     "files_searched": files_searched,
-                    "showing": min(len(results), 10),
-                    "note": "Limited to 10 results for token efficiency"
+                    "showing": min(len(results), 15),
+                    "note": f"Showing {min(len(results), 15)} of {len(results)} results"
                 }
             )
         except Exception as e:
@@ -597,11 +597,11 @@ class RepositoryTools:
 
             logger.info(f"Database schema analysis complete: {schema_info['table_count']} tables found")
 
-            # AGGRESSIVE LIMIT: Max 20 tables to prevent token overflow
-            if len(schema_info["tables"]) > 20:
-                logger.warning(f"Limiting results to 20 tables (found {len(schema_info['tables'])})")
-                schema_info["tables"] = schema_info["tables"][:20]
-                schema_info["note"] = f"Showing first 20 of {schema_info['table_count']} tables. Use more specific search."
+            # Limit results for efficiency: Max 30 tables (balanced)
+            if len(schema_info["tables"]) > 30:
+                logger.warning(f"Limiting results to 30 tables (found {len(schema_info['tables'])})")
+                schema_info["tables"] = schema_info["tables"][:30]
+                schema_info["note"] = f"Showing first 30 of {schema_info['table_count']} tables. Select specific database schemas in context filter for more targeted results."
 
             return ToolResult(
                 success=True,
@@ -617,69 +617,121 @@ class RepositoryTools:
             return ToolResult(success=False, data=None, error=str(e))
 
     async def find_table(self, table_name: str) -> ToolResult:
-        """Find a specific database table and return its columns (MOST EFFICIENT for single table queries)"""
+        """Find a specific database table and return ALL its columns"""
         try:
             logger.info(f"Finding specific table: {table_name}")
 
-            # SQL Server pattern for CREATE TABLE
-            table_pattern = re.compile(
-                rf'CREATE\s+TABLE\s+(?:\[?\w+\]?\.)?\[?{re.escape(table_name)}\]?\s*\(',
-                re.IGNORECASE
-            )
+            # Try multiple search patterns - from most specific to least specific
+            search_patterns = [
+                f"*{table_name}_t.sql",  # Exact match with _t suffix (e.g., C1_PATIENT_t.sql)
+                f"*{table_name}.sql",     # Exact match
+                f"*{table_name}*.sql"     # Contains pattern
+            ]
+
             column_pattern = re.compile(r'\[(\w+)\]\s+(\w+(?:\s*\([^)]+\))?)', re.IGNORECASE)
 
             search_paths = [
                 "AB5Database/AB5Database/AB3/Tables",
+                "AB5Database/AB5Database/AB4/Tables",
                 "AB5Database/AB5Audit/dbo/Tables",
-                "AB5Database/AB5Database/dbo/Tables"
+                "AB5Database/AB5Database/dbo/Tables",
+                "AB5Database/AB5Database/PAT/Tables"
             ]
+
+            found_tables = []
 
             for search_path in search_paths:
                 tables_dir = self.repo_path / search_path
                 if not tables_dir.exists():
                     continue
 
-                # Look for files that might contain this table
-                for file_path in tables_dir.glob(f"*{table_name}*.sql"):
-                    if not self._is_path_allowed(file_path):
-                        continue
+                # Try each search pattern in order
+                for pattern in search_patterns:
+                    for file_path in tables_dir.glob(pattern):
+                        if not self._is_path_allowed(file_path):
+                            continue
 
-                    try:
-                        content = file_path.read_text(encoding='utf-8', errors='ignore')
+                        try:
+                            content = file_path.read_text(encoding='utf-8', errors='ignore')
 
-                        if table_pattern.search(content):
-                            # Found the table!
-                            columns = []
-                            for col_match in column_pattern.finditer(content):
-                                col_name = col_match.group(1)
-                                col_type = col_match.group(2)
-                                if col_name.upper() not in ['PRIMARY', 'FOREIGN', 'UNIQUE', 'INDEX', 'KEY', 'CONSTRAINT']:
-                                    columns.append({
-                                        "name": col_name,
-                                        "type": col_type
+                            # Extract actual table name from CREATE TABLE statement
+                            table_match = re.search(
+                                r'CREATE\s+TABLE\s+(?:\[?\w+\]?\.)?\[?(\w+)\]?\s*\(',
+                                content,
+                                re.IGNORECASE
+                            )
+
+                            if table_match:
+                                actual_table_name = table_match.group(1)
+
+                                # Check if this is the table we're looking for
+                                if table_name.lower() in actual_table_name.lower():
+                                    # Extract ALL columns
+                                    columns = []
+                                    for col_match in column_pattern.finditer(content):
+                                        col_name = col_match.group(1)
+                                        col_type = col_match.group(2)
+                                        if col_name.upper() not in ['PRIMARY', 'FOREIGN', 'UNIQUE', 'INDEX', 'KEY', 'CONSTRAINT']:
+                                            columns.append({
+                                                "name": col_name,
+                                                "type": col_type
+                                            })
+
+                                    found_tables.append({
+                                        "table": actual_table_name,
+                                        "columns": columns,
+                                        "file": file_path.name,
+                                        "path": str(file_path.relative_to(self.repo_path)),
+                                        "column_count": len(columns)
                                     })
 
-                            logger.info(f"Found table {table_name} with {len(columns)} columns")
+                        except Exception as e:
+                            logger.debug(f"Error reading {file_path.name}: {e}")
+                            continue
 
-                            return ToolResult(
-                                success=True,
-                                data={
-                                    "table": table_name,
-                                    "columns": columns,
-                                    "file": file_path.name
-                                },
-                                metadata={"column_count": len(columns)}
-                            )
-                    except Exception as e:
-                        logger.debug(f"Error reading {file_path.name}: {e}")
-                        continue
+            # Return results
+            if not found_tables:
+                return ToolResult(
+                    success=False,
+                    data=None,
+                    error=f"Table matching '{table_name}' not found in database schema. Try using the exact table name (e.g., 'C1_PATIENT_t')."
+                )
 
-            # Not found
+            # If multiple tables found, return the one with most columns matching "patient" keyword
+            # This helps find the main patient table vs related tables
+            if len(found_tables) > 1:
+                # Prioritize tables with exact name match
+                exact_matches = [t for t in found_tables if table_name.upper() in t["table"].upper()]
+                if exact_matches:
+                    found_tables = exact_matches
+
+                # Sort by relevance (exact match first, then by column count)
+                found_tables.sort(key=lambda x: (
+                    -1 if x["table"].upper() == table_name.upper() else 0,
+                    -x["column_count"]
+                ))
+
+            best_match = found_tables[0]
+            logger.info(f"Found table {best_match['table']} with {best_match['column_count']} columns")
+
+            # Return the best match with metadata about other matches
+            result_data = {
+                "table": best_match["table"],
+                "columns": best_match["columns"],
+                "file": best_match["file"],
+                "path": best_match["path"]
+            }
+
+            if len(found_tables) > 1:
+                result_data["note"] = f"Found {len(found_tables)} matching tables. Showing: {best_match['table']}"
+                result_data["other_matches"] = [t["table"] for t in found_tables[1:]]
+
             return ToolResult(
-                success=False,
-                data=None,
-                error=f"Table '{table_name}' not found in database schema"
+                success=True,
+                data=result_data,
+                metadata={"column_count": best_match["column_count"], "total_matches": len(found_tables)}
             )
+
         except Exception as e:
             logger.error(f"Error finding table: {e}")
             return ToolResult(success=False, data=None, error=str(e))
@@ -789,9 +841,9 @@ class ClaudeAgent:
             ),
             "find_table": AgentTool(
                 name="find_table",
-                description="Find a SPECIFIC table by name and get ALL its columns. MOST EFFICIENT for questions about a specific table (e.g., 'show columns from patient table'). Use this when the user asks about a specific table.",
+                description="Find a SPECIFIC table by name and get ALL its columns. Returns the complete list of columns with types. When user asks to 'show all columns', you MUST list EVERY SINGLE column returned, not summarize. Use this when the user asks about a specific table.",
                 parameters=[
-                    {"name": "table_name", "type": "string", "required": True, "description": "The exact table name to find (e.g., 'C1_PATIENT_t' or 'PATIENT')"}
+                    {"name": "table_name", "type": "string", "required": True, "description": "The table name to find (e.g., 'C1_PATIENT_t', 'PATIENT', or just 'patient')"}
                 ],
                 handler=self.tools.find_table
             ),
@@ -884,35 +936,50 @@ class ClaudeAgent:
             # Build tools for API
             api_tools = self._build_tools_for_api()
 
-            # Conversation messages
-            messages = [
-                {
+            # Start with conversation history (keep last 6 messages to maintain context)
+            messages = self.conversation_history[-6:] if self.conversation_history else []
+
+            # Add system prompt for first message
+            if not messages:
+                messages.append({
                     "role": "user",
-                    "content": f"""Answer this question about the code repository: {query}
+                    "content": """You are a code repository assistant with access to tools for analyzing code.
 
-**CRITICAL RULES**:
-- Maximum 3 tool calls - be VERY selective!
-- Stop after getting useful information - don't over-search
+**CRITICAL RULE FOR DISPLAYING DATA**:
+- When you receive data from tools, ALWAYS display it COMPLETELY
+- NEVER summarize, truncate, or omit items from tool results
+- If find_table returns 32 columns, list ALL 32 columns
+- If search_code returns 15 results, show ALL 15 results
+- DO NOT say "and X more items" - show them all!
+- Use numbered lists to display all items clearly
 
-**TOOL SELECTION GUIDE** (choose the MOST EFFICIENT one):
-- find_table: For questions about A SPECIFIC TABLE (e.g., "show columns from X table"). USE THIS FIRST for table questions!
-- analyze_database_schema: Only to LIST all tables, not for specific table details
-- search_code: Search for code patterns (limit: 10 results)
-- read_file: Read one specific file
-- list_files: Find files (limit: 30 files)
+**GUIDELINES**:
+- Use tools efficiently to gather information
+- Maintain context from previous questions in this conversation
+- For follow-up questions, refer to information from earlier in the conversation
 
-**For database questions**:
-1. If asking about a SPECIFIC table → use find_table with table name
-2. If asking "what tables exist" → use analyze_database_schema
-3. Do NOT use both tools for the same question!
+**AVAILABLE TOOLS**:
+- find_table: Find a SPECIFIC database table and get ALL its columns
+- analyze_database_schema: List all available database tables (up to 30 tables)
+- search_code: Search for code patterns (up to 15 matches)
+- read_file: Read a specific file's content
+- list_files: List files matching a pattern
+- find_definition: Find where functions/classes are defined"""
+                })
+                messages.append({
+                    "role": "assistant",
+                    "content": "I understand. I'll help you analyze the code repository using the available tools. When displaying data from tools, I will show EVERY item completely without summarizing or omitting anything."
+                })
 
-Answer based on what you find - even if incomplete. Users prefer quick partial answers over exhaustive searches."""
-                }
-            ]
+            # Add the current query
+            messages.append({
+                "role": "user",
+                "content": query
+            })
 
             # Track tool usage for user display
             tools_used = []
-            max_iterations = 3  # DRASTICALLY reduced for token efficiency
+            max_iterations = 7  # Balanced: enough to complete most tasks without infinite loops
             iteration = 0
 
             while iteration < max_iterations:
@@ -930,7 +997,7 @@ Answer based on what you find - even if incomplete. Users prefer quick partial a
                 try:
                     response = claude_client.messages.create(
                         model="claude-3-5-haiku-20241022",  # Using cheaper Haiku model
-                        max_tokens=1024,  # DRASTICALLY REDUCED from 2000 to save tokens
+                        max_tokens=4096,  # Increased to allow listing all columns/results
                         tools=api_tools,
                         messages=messages
                     )
@@ -978,32 +1045,43 @@ Answer based on what you find - even if incomplete. Users prefer quick partial a
                             # Execute the tool
                             result = await self._execute_tool(tool_name, tool_input)
 
-                            # AGGRESSIVE truncation for Claude (save tokens!)
+                            # Balanced truncation for Claude (efficiency vs completeness)
                             if result.success:
                                 data = result.data
 
-                                # MUCH MORE AGGRESSIVE truncation
-                                if isinstance(data, str):
-                                    # Strings: max 2000 chars (reduced from 5000)
-                                    if len(data) > 2000:
-                                        data = data[:2000] + "\n...[truncated]"
+                                # DON'T truncate find_table results - user wants ALL columns!
+                                if tool_name == "find_table":
+                                    # Keep all columns, just ensure strings aren't too long
+                                    if isinstance(data, dict) and "columns" in data:
+                                        for col in data["columns"]:
+                                            if isinstance(col, dict):
+                                                for k, v in col.items():
+                                                    if isinstance(v, str) and len(v) > 200:
+                                                        col[k] = v[:200] + "..."
+                                # For other tools, apply moderate truncation
+                                elif isinstance(data, str):
+                                    # Strings: max 4000 chars (balanced)
+                                    if len(data) > 4000:
+                                        data = data[:4000] + "\n...[truncated for length]"
                                 elif isinstance(data, list):
-                                    # Lists: max 8 items (reduced from 20)
-                                    if len(data) > 8:
-                                        data = data[:8] + [{"note": f"...{len(data) - 8} more items hidden"}]
-                                    # Also truncate long strings in list items
+                                    # Lists: max 15 items (balanced)
+                                    if len(data) > 15:
+                                        data = data[:15] + [{"note": f"...{len(data) - 15} more items omitted"}]
+                                    # Truncate very long strings in list items
                                     for i, item in enumerate(data):
                                         if isinstance(item, dict):
                                             for k, v in item.items():
-                                                if isinstance(v, str) and len(v) > 300:
-                                                    item[k] = v[:300] + "..."
+                                                if isinstance(v, str) and len(v) > 500:
+                                                    item[k] = v[:500] + "..."
                                 elif isinstance(data, dict):
-                                    # Dicts: limit string values to 300 chars
+                                    # Dicts: limit string values to 500 chars
                                     for k, v in list(data.items()):
-                                        if isinstance(v, str) and len(v) > 300:
-                                            data[k] = v[:300] + "..."
-                                        elif isinstance(v, list) and len(v) > 8:
-                                            data[k] = v[:8]
+                                        if isinstance(v, str) and len(v) > 500:
+                                            data[k] = v[:500] + "..."
+                                        elif isinstance(v, list) and len(v) > 15:
+                                            # Don't truncate if it's a columns list
+                                            if k != "columns":
+                                                data[k] = v[:15]
 
                                 tool_result_content = {
                                     "data": data,
@@ -1049,6 +1127,20 @@ Answer based on what you find - even if incomplete. Users prefer quick partial a
                         tools_str = ", ".join(unique_tools)
                         final_text = f"🔧 **Tools used:** {tools_str}\n\n{final_text}"
 
+                    # Save to conversation history for follow-up questions
+                    self.conversation_history.append({
+                        "role": "user",
+                        "content": query
+                    })
+                    self.conversation_history.append({
+                        "role": "assistant",
+                        "content": final_text
+                    })
+
+                    # Keep only last 10 messages (5 exchanges) to prevent token overflow
+                    if len(self.conversation_history) > 10:
+                        self.conversation_history = self.conversation_history[-10:]
+
                     return final_text
                 else:
                     # Unexpected stop reason
@@ -1057,12 +1149,13 @@ Answer based on what you find - even if incomplete. Users prefer quick partial a
 
             # Reached max iterations
             logger.warning(f"Maximum iterations ({max_iterations}) reached. Tools used: {tools_used}")
-            final_message = f"⚠️ Query reached the {max_iterations}-tool limit for token efficiency.\n\n"
+            final_message = f"⚠️ Query reached the maximum of {max_iterations} tool iterations.\n\n"
             final_message += f"Tools used: {', '.join(set(tools_used))}\n\n"
-            final_message += "To get better results:\n"
-            final_message += "- Ask a more specific question (e.g., 'show columns from PATIENT table' instead of 'show all tables')\n"
-            final_message += "- Select fewer projects in the context filter\n"
-            final_message += "- Break complex questions into smaller parts"
+            final_message += "This usually means the query is too complex or the search scope is too broad.\n\n"
+            final_message += "Try:\n"
+            final_message += "- Breaking your question into smaller, more specific parts\n"
+            final_message += "- Selecting only the relevant projects in the context filter\n"
+            final_message += "- Using more specific search terms or table names"
             return final_message
 
         except Exception as e:
@@ -1105,6 +1198,8 @@ class ConnectionManager:
                 await self.update_agent_context(websocket, message)
             elif action == 'cancel':
                 await self.cancel_query(websocket, message)
+            elif action == 'clear_history':
+                await self.clear_conversation_history(websocket, message)
             else:
                 await self.send_json(websocket, {
                     'type': 'error',
@@ -1116,6 +1211,27 @@ class ConnectionManager:
                 'type': 'error',
                 'message': str(e)
             })
+
+    async def clear_conversation_history(self, websocket: WebSocket, message: dict):
+        """Clear conversation history for an agent"""
+        repo_path = message.get('repo_path')
+
+        if repo_path not in self.agents:
+            await self.send_json(websocket, {
+                'type': 'error',
+                'message': 'Agent not initialized for this repository'
+            })
+            return
+
+        # Clear the conversation history
+        agent = self.agents[repo_path]
+        agent.conversation_history = []
+        logger.info(f"Conversation history cleared for {repo_path}")
+
+        await self.send_json(websocket, {
+            'type': 'history_cleared',
+            'message': 'Conversation history cleared successfully'
+        })
 
     async def cancel_query(self, websocket: WebSocket, message: dict):
         """Cancel an ongoing query"""
