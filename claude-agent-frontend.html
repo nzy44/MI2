@@ -6,7 +6,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Claude Agent Repository Scanner</title>
+    <title>Medicloud AI - Code Repository Assistant</title>
     
     <!-- React and Babel -->
     <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
@@ -33,10 +33,10 @@
     <script type="text/babel">
         const { useState, useEffect, useRef } = React;
         
-        const ClaudeAgentInterface = () => {
+        const MedicloudAI = () => {
             const [messages, setMessages] = useState([]);
             const [input, setInput] = useState('');
-            const [repoPath, setRepoPath] = useState('C:\\Users\\artisd\\source\\repos\\AB5');
+            const [repoPath, setRepoPath] = useState(''); // Will be provided by backend on initialization
             const [connected, setConnected] = useState(false);
             const [processing, setProcessing] = useState(false);
             const [agentTools, setAgentTools] = useState([]);
@@ -45,15 +45,15 @@
             const [toolHistory, setToolHistory] = useState([]);
             const [currentToolUsage, setCurrentToolUsage] = useState(null);
             const [selectedProjects, setSelectedProjects] = useState({
-                client: [],
-                database: [],
-                businessLogic: []
+                projects: [],
+                database: []
             });
             const [projectStructure, setProjectStructure] = useState(null);
+            const [expandedSolutions, setExpandedSolutions] = useState({});
             const wsRef = useRef(null);
             const messagesEndRef = useRef(null);
             const processingTimeoutRef = useRef(null);
-            
+
             useEffect(() => {
                 connectWebSocket();
                 return () => {
@@ -64,11 +64,18 @@
             }, []);
 
             useEffect(() => {
-                // Auto-initialize repository when connected
-                if (connected && repoPath && !repoStructure) {
-                    initializeRepo(repoPath);
+                // Initialize when connected - backend already has structure cached from startup
+                if (connected && !repoStructure) {
+                    initializeRepo(null); // Backend will use DEFAULT_REPO_PATH with cached structure
                 }
             }, [connected]);
+
+            const toggleSolution = (solutionName) => {
+                setExpandedSolutions(prev => ({
+                    ...prev,
+                    [solutionName]: !prev[solutionName]
+                }));
+            };
             
             const connectWebSocket = () => {
                 try {
@@ -76,7 +83,7 @@
                     
                     wsRef.current.onopen = () => {
                         setConnected(true);
-                        addMessage('system', '✅ Connected to Claude Agent');
+                        addMessage('system', '✅ Connected to Medicloud AI');
                     };
                     
                     wsRef.current.onmessage = (event) => {
@@ -106,6 +113,9 @@
                         setAgentTools(data.tools || []);
                         setRepoStructure(data.structure);
                         setProjectStructure(data.projectStructure || null);
+                        if (data.repo_path) {
+                            setRepoPath(data.repo_path);
+                        }
                         addMessage('agent', `✅ Repository initialized. Tools are now available for automatic use.`);
                         break;
 
@@ -185,16 +195,14 @@
             };
             
             const initializeRepo = (path = null) => {
-                const targetPath = path || repoPath;
+                const targetPath = path || repoPath || null;
 
-                if (targetPath) {
-                    addMessage('user', `Initializing repository: ${targetPath}`);
-                    sendMessage({
-                        action: 'initialize',
-                        repo_path: targetPath,
-                        selected_projects: selectedProjects
-                    });
-                }
+                addMessage('user', `Initializing repository${targetPath ? ': ' + targetPath : ' (using configured path)'}...`);
+                sendMessage({
+                    action: 'initialize',
+                    repo_path: targetPath,
+                    selected_projects: selectedProjects
+                });
             };
             
             const sendQuery = () => {
@@ -311,10 +319,10 @@
             
             return (
                 <div className="flex h-screen bg-gray-900">
-                    {/* Sidebar - Tools & Info */}
-                    <div className="w-80 bg-gray-950 border-r border-gray-800 flex flex-col">
+                    {/* Sidebar - Tools & Info - BIGGER */}
+                    <div className="w-1/3 bg-gray-950 border-r border-gray-800 flex flex-col">
                         <div className="p-4 border-b border-gray-800">
-                            <h2 className="text-lg font-bold mb-3 text-green-400">🤖 Claude Agent Scanner</h2>
+                            <h2 className="text-lg font-bold mb-3 text-green-400">🏥 Medicloud AI</h2>
                             <div className="text-xs text-gray-500 mb-2">Repository auto-initialized on startup</div>
                         </div>
                         
@@ -374,27 +382,92 @@
 
                                 {projectStructure && (
                                     <>
-                                        {/* Client Projects */}
-                                        {projectStructure.client && projectStructure.client.length > 0 && (
+                                        {/* Solutions with nested projects - Tree Structure */}
+                                        {projectStructure.solutions && projectStructure.solutions.length > 0 && (
                                             <div className="mb-3">
-                                                <div className="text-xs font-semibold text-green-400 mb-2">
-                                                    🖥️ Client ({projectStructure.client.length} projects)
+                                                <div className="text-xs font-semibold text-yellow-400 mb-2">
+                                                    📦 Solutions ({projectStructure.solutions.length})
                                                 </div>
-                                                <div className="space-y-1 pl-3 border-l-2 border-gray-800 max-h-40 overflow-y-auto">
-                                                    {projectStructure.client.map(project => (
+                                                <div className="space-y-1 max-h-96 overflow-y-auto">
+                                                    {projectStructure.solutions.map(solution => (
+                                                        <div key={solution.name} className="border-l-2 border-gray-800 pl-2">
+                                                            {/* Solution Header - Collapsible */}
+                                                            <div
+                                                                className="flex items-center gap-2 text-xs cursor-pointer hover:bg-gray-800 p-1 rounded group"
+                                                                onClick={() => toggleSolution(solution.name)}
+                                                                title={`Path: ${solution.path}`}
+                                                            >
+                                                                <span className="text-yellow-400">
+                                                                    {expandedSolutions[solution.name] ? '▼' : '▶'}
+                                                                </span>
+                                                                <span className="text-yellow-300 font-semibold">
+                                                                    {solution.display}
+                                                                </span>
+                                                                <span className="text-gray-600 text-xs">
+                                                                    ({solution.projects?.length || 0} projects)
+                                                                </span>
+                                                            </div>
+
+                                                            {/* Solution Projects - Nested under solution */}
+                                                            {expandedSolutions[solution.name] && solution.projects && solution.projects.length > 0 && (
+                                                                <div className="ml-4 mt-1 space-y-1 border-l-2 border-gray-700 pl-2">
+                                                                    {solution.projects.map(project => (
+                                                                        <label
+                                                                            key={project.name}
+                                                                            className={`flex items-start gap-2 text-xs cursor-pointer hover:bg-gray-800 p-1 rounded group ${
+                                                                                isProjectSelected('projects', project.name) ? 'bg-gray-800 border-l-2 border-green-500' : ''
+                                                                            }`}
+                                                                            title={`Path: ${project.path}`}
+                                                                        >
+                                                                            <input
+                                                                                type="checkbox"
+                                                                                checked={isProjectSelected('projects', project.name)}
+                                                                                onChange={() => toggleProject('projects', project)}
+                                                                                className="rounded mt-0.5"
+                                                                            />
+                                                                            <div className="flex-1">
+                                                                                <div className={`${isProjectSelected('projects', project.name) ? 'text-green-400 font-semibold' : 'text-green-300'}`}>
+                                                                                    {project.display}
+                                                                                </div>
+                                                                                <div className="text-gray-600 text-xs opacity-0 group-hover:opacity-100 transition-opacity">
+                                                                                    {project.path}
+                                                                                </div>
+                                                                            </div>
+                                                                        </label>
+                                                                    ))}
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            </div>
+                                        )}
+
+                                        {/* Orphaned Projects (not in any solution) */}
+                                        {projectStructure.projects && projectStructure.projects.length > 0 && (
+                                            <div className="mb-3">
+                                                <div className="text-xs font-semibold text-gray-400 mb-2">
+                                                    📁 Orphaned Projects ({projectStructure.projects.length})
+                                                </div>
+                                                <div className="space-y-1 pl-3 border-l-2 border-gray-800 max-h-48 overflow-y-auto">
+                                                    {projectStructure.projects.map(project => (
                                                         <label
                                                             key={project.name}
-                                                            className="flex items-start gap-2 text-xs cursor-pointer hover:bg-gray-800 p-1 rounded group"
+                                                            className={`flex items-start gap-2 text-xs cursor-pointer hover:bg-gray-800 p-1 rounded group ${
+                                                                isProjectSelected('projects', project.name) ? 'bg-gray-800 border-l-2 border-green-500' : ''
+                                                            }`}
                                                             title={`Path: ${project.path}`}
                                                         >
                                                             <input
                                                                 type="checkbox"
-                                                                checked={isProjectSelected('client', project.name)}
-                                                                onChange={() => toggleProject('client', project)}
+                                                                checked={isProjectSelected('projects', project.name)}
+                                                                onChange={() => toggleProject('projects', project)}
                                                                 className="rounded mt-0.5"
                                                             />
                                                             <div className="flex-1">
-                                                                <div>{project.display}</div>
+                                                                <div className={`${isProjectSelected('projects', project.name) ? 'text-green-400 font-semibold' : 'text-gray-400'}`}>
+                                                                    {project.display}
+                                                                </div>
                                                                 <div className="text-gray-600 text-xs opacity-0 group-hover:opacity-100 transition-opacity">
                                                                     {project.path}
                                                                 </div>
@@ -405,17 +478,19 @@
                                             </div>
                                         )}
 
-                                        {/* Database Projects */}
+                                        {/* Database Schemas */}
                                         {projectStructure.database && projectStructure.database.length > 0 && (
                                             <div className="mb-3">
                                                 <div className="text-xs font-semibold text-blue-400 mb-2">
                                                     🗄️ Database ({projectStructure.database.length} schemas)
                                                 </div>
-                                                <div className="space-y-1 pl-3 border-l-2 border-gray-800 max-h-40 overflow-y-auto">
+                                                <div className="space-y-1 pl-3 border-l-2 border-gray-800 max-h-48 overflow-y-auto">
                                                     {projectStructure.database.map(project => (
                                                         <label
                                                             key={project.name}
-                                                            className="flex items-start gap-2 text-xs cursor-pointer hover:bg-gray-800 p-1 rounded group"
+                                                            className={`flex items-start gap-2 text-xs cursor-pointer hover:bg-gray-800 p-1 rounded group ${
+                                                                isProjectSelected('database', project.name) ? 'bg-gray-800 border-l-2 border-blue-500' : ''
+                                                            }`}
                                                             title={`Path: ${project.path}`}
                                                         >
                                                             <input
@@ -425,38 +500,9 @@
                                                                 className="rounded mt-0.5"
                                                             />
                                                             <div className="flex-1">
-                                                                <div>{project.display}</div>
-                                                                <div className="text-gray-600 text-xs opacity-0 group-hover:opacity-100 transition-opacity">
-                                                                    {project.path}
+                                                                <div className={`${isProjectSelected('database', project.name) ? 'text-blue-400 font-semibold' : 'text-gray-300'}`}>
+                                                                    {project.display}
                                                                 </div>
-                                                            </div>
-                                                        </label>
-                                                    ))}
-                                                </div>
-                                            </div>
-                                        )}
-
-                                        {/* Business Logic Projects */}
-                                        {projectStructure.businessLogic && projectStructure.businessLogic.length > 0 && (
-                                            <div className="mb-3">
-                                                <div className="text-xs font-semibold text-purple-400 mb-2">
-                                                    ⚙️ Business Logic ({projectStructure.businessLogic.length} projects)
-                                                </div>
-                                                <div className="space-y-1 pl-3 border-l-2 border-gray-800 max-h-40 overflow-y-auto">
-                                                    {projectStructure.businessLogic.map(project => (
-                                                        <label
-                                                            key={project.name}
-                                                            className="flex items-start gap-2 text-xs cursor-pointer hover:bg-gray-800 p-1 rounded group"
-                                                            title={`Path: ${project.path}`}
-                                                        >
-                                                            <input
-                                                                type="checkbox"
-                                                                checked={isProjectSelected('businessLogic', project.name)}
-                                                                onChange={() => toggleProject('businessLogic', project)}
-                                                                className="rounded mt-0.5"
-                                                            />
-                                                            <div className="flex-1">
-                                                                <div>{project.display}</div>
                                                                 <div className="text-gray-600 text-xs opacity-0 group-hover:opacity-100 transition-opacity">
                                                                     {project.path}
                                                                 </div>
@@ -474,9 +520,46 @@
                                 )}
 
                                 <div className="mt-3 pt-3 border-t border-gray-800">
-                                    <div className="text-xs text-gray-600">
-                                        Selected: {selectedProjects.client.length + selectedProjects.database.length + selectedProjects.businessLogic.length} items
+                                    <div className="text-xs font-semibold text-blue-400 mb-2">
+                                        ✓ Context Selection Summary
                                     </div>
+                                    <div className="text-xs text-gray-400 mb-2">
+                                        Total selected: <span className="text-green-400 font-bold">{selectedProjects.projects.length + selectedProjects.database.length}</span> items
+                                    </div>
+
+                                    {/* Show selected projects */}
+                                    {selectedProjects.projects.length > 0 && (
+                                        <div className="mb-2">
+                                            <div className="text-xs text-gray-500 mb-1">📁 Projects ({selectedProjects.projects.length}):</div>
+                                            <div className="max-h-32 overflow-y-auto bg-gray-900 rounded p-2">
+                                                {selectedProjects.projects.map((proj, idx) => (
+                                                    <div key={idx} className="text-xs text-green-300 truncate" title={typeof proj === 'object' ? proj.path : proj}>
+                                                        • {typeof proj === 'object' ? proj.display || proj.name : proj}
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </div>
+                                    )}
+
+                                    {/* Show selected databases */}
+                                    {selectedProjects.database.length > 0 && (
+                                        <div className="mb-2">
+                                            <div className="text-xs text-gray-500 mb-1">🗄️ Database ({selectedProjects.database.length}):</div>
+                                            <div className="max-h-32 overflow-y-auto bg-gray-900 rounded p-2">
+                                                {selectedProjects.database.map((db, idx) => (
+                                                    <div key={idx} className="text-xs text-blue-300 truncate" title={typeof db === 'object' ? db.path : db}>
+                                                        • {typeof db === 'object' ? db.display || db.name : db}
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </div>
+                                    )}
+
+                                    {selectedProjects.projects.length === 0 && selectedProjects.database.length === 0 && (
+                                        <div className="text-xs text-gray-600 italic bg-gray-900 rounded p-2">
+                                            No filters selected - searching entire repository
+                                        </div>
+                                    )}
                                 </div>
                             </div>
 
@@ -485,7 +568,7 @@
                                 <div className="border-t border-gray-800 pt-4">
                                     <div className="text-xs font-semibold text-gray-400 mb-3">🔧 Available Tools</div>
                                     <div className="text-xs text-gray-600 mb-2 italic">
-                                        Tools are used automatically by Claude:
+                                        Tools are used automatically by Medicloud AI:
                                     </div>
                                     <div className="space-y-1">
                                         {agentTools.map(tool => {
@@ -521,7 +604,7 @@
                         <div className="bg-gray-950 border-b border-gray-800 p-4">
                             <div className="flex items-center justify-between">
                                 <div>
-                                    <h1 className="text-lg font-semibold">Claude Agent Assistant</h1>
+                                    <h1 className="text-lg font-semibold">Medicloud AI</h1>
                                     <p className="text-xs text-gray-500">
                                         AI agent with tools to analyze your codebase
                                     </p>
@@ -547,7 +630,7 @@
                             {messages.length === 0 && (
                                 <div className="text-center text-gray-500 mt-10">
                                     <div className="text-4xl mb-4">🤖</div>
-                                    <div className="text-lg mb-2">Claude Agent Ready</div>
+                                    <div className="text-lg mb-2">Medicloud AI Ready</div>
                                     <div className="text-sm">Initialize a repository to start analyzing code</div>
                                 </div>
                             )}
@@ -647,7 +730,7 @@
         
         // Render the app
         const root = ReactDOM.createRoot(document.getElementById('root'));
-        root.render(<ClaudeAgentInterface />);
+        root.render(<MedicloudAI />);
     </script>
 </body>
 </html>

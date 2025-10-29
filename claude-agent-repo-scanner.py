@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Repository Scanner with Claude Agent Architecture
-An agent-based system where Claude can use tools to explore and analyze code repositories
+Medicloud AI - Code Repository Assistant
+An intelligent assistant for analyzing medical software repositories
 """
 
 import os
@@ -30,7 +30,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # Initialize FastAPI app
-app = FastAPI(title="Claude Agent Repository Scanner")
+app = FastAPI(title="Medicloud AI")
 
 # CORS configuration
 app.add_middleware(
@@ -41,32 +41,230 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# API Key Configuration
+# Medicloud AI Startup Configuration
 def get_api_key():
     """Get API key from environment or prompt user"""
     api_key = os.getenv("ANTHROPIC_API_KEY")
-    
+
     if not api_key:
         print("\n" + "="*60)
-        print("CLAUDE API KEY REQUIRED")
+        print("MEDICLOUD AI - API KEY REQUIRED")
         print("="*60)
         print("\nOption 1: Set environment variable:")
         print('  setx ANTHROPIC_API_KEY "your-api-key-here"')
         print("\nOption 2: Enter it now:")
         api_key = input("  API key: ").strip()
-        
+
         if api_key:
             os.environ["ANTHROPIC_API_KEY"] = api_key
-            print("\n✓ API key set")
+            print("\n✓ API key set successfully")
         else:
-            print("\n⚠ No API key - limited functionality")
+            print("\n⚠ No API key provided - limited functionality")
             return None
-    
+    else:
+        print("\n✓ API key found in environment")
+
     return api_key
 
-# Initialize Claude client
+def get_repository_path():
+    """Get default repository path from environment or prompt user"""
+    repo_path = os.getenv("MEDICLOUD_REPO_PATH")
+
+    if not repo_path:
+        print("\n" + "="*60)
+        print("MEDICLOUD AI - REPOSITORY PATH CONFIGURATION")
+        print("="*60)
+        print("\nEnter the path to your AB5 repository:")
+        print("  Example: C:\\Users\\YourName\\source\\repos\\AB5")
+        print("\nOption 1: Set environment variable:")
+        print('  setx MEDICLOUD_REPO_PATH "C:\\path\\to\\AB5"')
+        print("\nOption 2: Enter it now:")
+        repo_path = input("  Repository path: ").strip()
+
+        if repo_path:
+            # Validate path exists
+            if Path(repo_path).exists():
+                os.environ["MEDICLOUD_REPO_PATH"] = repo_path
+                print(f"\n✓ Repository path set: {repo_path}")
+            else:
+                print(f"\n⚠ Warning: Path does not exist: {repo_path}")
+                print("  Continuing anyway - you can initialize later")
+        else:
+            print("\n⚠ No repository path provided")
+            print("  You will need to specify path when initializing")
+            return None
+    else:
+        print(f"\n✓ Repository path found: {repo_path}")
+
+    return repo_path
+
+# Initialize Medicloud AI
+print("\n" + "="*60)
+print("  MEDICLOUD AI - CODE REPOSITORY ASSISTANT")
+print("  Intelligent analysis for medical software repositories")
+print("="*60)
+
 api_key = get_api_key()
 claude_client = anthropic.Anthropic(api_key=api_key) if api_key else None
+
+DEFAULT_REPO_PATH = get_repository_path()
+
+# Pre-discover repository structure on startup if path is available
+INITIAL_REPO_STRUCTURE = None
+if DEFAULT_REPO_PATH and Path(DEFAULT_REPO_PATH).exists():
+    print("\n🔍 Discovering repository structure...")
+    # We'll define discover_repository_structure as a standalone function first
+    def discover_repo_structure_startup(repo_path: str) -> dict:
+        """Discover repository structure at startup"""
+        base_path = Path(repo_path)
+        structure = {
+            "solutions": [],
+            "projects": [],
+            "database": []
+        }
+
+        logger.info(f"Discovering structure for repository: {repo_path}")
+
+        # Find all .sln files (Visual Studio solutions)
+        sln_files = list(base_path.rglob("*.sln"))
+        ignored_dirs = {"node_modules", ".git", "bin", "obj", "packages"}
+
+        for sln_file in sln_files[:30]:  # Limit to first 30 solutions
+            if any(ignored in sln_file.parts for ignored in ignored_dirs):
+                continue
+
+            # Parse solution file to get projects
+            solution_projects = []
+            try:
+                content = sln_file.read_text(encoding='utf-8', errors='ignore')
+                # Parse project lines: Project("{...}") = "Name", "Path", "{...}"
+                import re
+                project_pattern = re.compile(r'Project\("[^"]+"\)\s*=\s*"([^"]+)"\s*,\s*"([^"]+)"', re.IGNORECASE)
+                for match in project_pattern.finditer(content):
+                    proj_name = match.group(1)
+                    proj_path = match.group(2)
+
+                    # Skip solution folders
+                    if not proj_path.endswith(('.csproj', '.vbproj', '.sqlproj', '.vcxproj')):
+                        continue
+
+                    # Make path relative to base_path
+                    full_proj_path = sln_file.parent / proj_path
+                    try:
+                        rel_proj_path = full_proj_path.relative_to(base_path)
+                        solution_projects.append({
+                            "name": proj_name,
+                            "path": str(rel_proj_path.parent),
+                            "file": str(rel_proj_path),
+                            "display": proj_name
+                        })
+                    except ValueError:
+                        # Path is outside base_path
+                        pass
+
+            except Exception as e:
+                logger.debug(f"Error parsing solution {sln_file.name}: {e}")
+
+            structure["solutions"].append({
+                "name": sln_file.stem,
+                "path": str(sln_file.relative_to(base_path)),
+                "display": f"📦 {sln_file.stem}",
+                "projects": solution_projects
+            })
+
+        # Discover orphaned projects (not in any solution)
+        all_solution_project_paths = set()
+        for solution in structure["solutions"]:
+            for proj in solution["projects"]:
+                all_solution_project_paths.add(proj["path"])
+
+        # Find all project files
+        for proj_file in base_path.rglob("*.*proj"):
+            if any(ignored in proj_file.parts for ignored in ignored_dirs):
+                continue
+
+            project_dir = proj_file.parent
+            rel_path = str(project_dir.relative_to(base_path))
+
+            # If not in any solution, add as orphaned project
+            if rel_path not in all_solution_project_paths:
+                structure["projects"].append({
+                    "name": project_dir.name,
+                    "path": rel_path,
+                    "display": f"{project_dir.name} (orphaned)",
+                    "type": "orphaned"
+                })
+
+        # Discover Database structures
+        sql_patterns = ["Tables", "Views", "Stored Procedures", "Functions", "StoredProcedures"]
+        for sql_dir_pattern in sql_patterns:
+            for sql_dir in base_path.rglob(sql_dir_pattern):
+                if sql_dir.is_dir() and not any(ignored in sql_dir.parts for ignored in ignored_dirs):
+                    rel_path = sql_dir.relative_to(base_path)
+                    schema_name = sql_dir.parent.name if sql_dir.parent != base_path else "root"
+
+                    if any(sql_dir.glob("*.sql")):
+                        structure["database"].append({
+                            "name": f"{schema_name}_{sql_dir.name.replace(' ', '')}",
+                            "path": str(rel_path),
+                            "display": f"{schema_name} / {sql_dir.name}",
+                            "type": "database"
+                        })
+
+        # Sort
+        structure["solutions"].sort(key=lambda x: x["name"])
+        structure["projects"].sort(key=lambda x: x["name"])
+        structure["database"].sort(key=lambda x: x["display"])
+
+        logger.info(f"Discovered: {len(structure['solutions'])} solutions, "
+                   f"{len(structure['projects'])} orphaned projects, "
+                   f"{len(structure['database'])} database schemas")
+
+        return structure
+
+    try:
+        INITIAL_REPO_STRUCTURE = discover_repo_structure_startup(DEFAULT_REPO_PATH)
+        print(f"✅ Repository structure discovered: {len(INITIAL_REPO_STRUCTURE['solutions'])} solutions, "
+              f"{len(INITIAL_REPO_STRUCTURE['projects'])} orphaned projects, "
+              f"{len(INITIAL_REPO_STRUCTURE['database'])} database schemas")
+    except Exception as e:
+        print(f"⚠️ Failed to discover repository structure: {e}")
+        logger.error(f"Startup discovery error: {e}")
+        import traceback
+        traceback.print_exc()
+
+# Pre-discover database paths on startup
+CACHED_DATABASE_PATHS = {}
+
+def discover_database_paths(repo_path: str) -> List[Path]:
+    """Discover database schema paths (cached)"""
+    global CACHED_DATABASE_PATHS
+
+    # Return cached if available
+    if repo_path in CACHED_DATABASE_PATHS:
+        return CACHED_DATABASE_PATHS[repo_path]
+
+    logger.info(f"Discovering database paths for: {repo_path}")
+    db_paths = []
+    base_path = Path(repo_path)
+    ignored_dirs = {"node_modules", ".git", "bin", "obj", "packages"}
+    sql_patterns = ["Tables", "Views", "Stored Procedures", "Functions", "StoredProcedures"]
+
+    for sql_dir_pattern in sql_patterns:
+        for sql_dir in base_path.rglob(sql_dir_pattern):
+            if sql_dir.is_dir() and not any(ignored in sql_dir.parts for ignored in ignored_dirs):
+                # Check if it actually contains SQL files
+                if any(sql_dir.glob("*.sql")):
+                    db_paths.append(sql_dir)
+
+    # Cache the result
+    CACHED_DATABASE_PATHS[repo_path] = db_paths
+    logger.info(f"Discovered and cached {len(db_paths)} database schema directories")
+    return db_paths
+
+# Discover database paths at startup if repo path is available
+if DEFAULT_REPO_PATH and Path(DEFAULT_REPO_PATH).exists():
+    discover_database_paths(DEFAULT_REPO_PATH)
 
 # Rate limiter to prevent hitting API limits
 class RateLimiter:
@@ -142,8 +340,10 @@ class RepositoryTools:
             "node_modules", ".git", "__pycache__", "dist", "build",
             ".next", "coverage", ".pytest_cache", "venv", ".venv"
         }
-        self.selected_projects = selected_projects or {"client": [], "database": [], "businessLogic": []}
+        self.selected_projects = selected_projects or {"projects": [], "database": []}
         self.allowed_paths = self._build_allowed_paths()
+        # Use cached database paths instead of rediscovering
+        self.database_paths = discover_database_paths(str(self.repo_path))
 
     def _build_allowed_paths(self) -> List[Path]:
         """Build list of allowed paths based on selected projects"""
@@ -533,18 +733,12 @@ class RepositoryTools:
             )
 
             file_count = 0
-            search_paths = [
-                "AB5Database/AB5Database/AB3/Tables",
-                "AB5Database/AB5Audit/dbo/Tables",
-                "AB5Database/AB5Database/dbo/Tables"
-            ]
+
+            # Use dynamically discovered database paths instead of hardcoded ones
+            tables_dirs = [path for path in self.database_paths if "Tables" in path.name or "Tables" in str(path)]
 
             # Only search in Tables folders for efficiency
-            for search_path in search_paths:
-                tables_dir = self.repo_path / search_path
-                if not tables_dir.exists():
-                    continue
-
+            for tables_dir in tables_dirs:
                 for file_path in tables_dir.glob("*.sql"):
                     if file_count >= 30:  # DRASTICALLY reduced from 100
                         logger.warning(f"Reached file limit (30) for database schema analysis")
@@ -630,23 +824,14 @@ class RepositoryTools:
 
             column_pattern = re.compile(r'\[(\w+)\]\s+(\w+(?:\s*\([^)]+\))?)', re.IGNORECASE)
 
-            search_paths = [
-                "AB5Database/AB5Database/AB3/Tables",
-                "AB5Database/AB5Database/AB4/Tables",
-                "AB5Database/AB5Audit/dbo/Tables",
-                "AB5Database/AB5Database/dbo/Tables",
-                "AB5Database/AB5Database/PAT/Tables"
-            ]
+            # Use dynamically discovered database paths
+            tables_dirs = [path for path in self.database_paths if "Tables" in path.name or "Tables" in str(path)]
 
             found_tables = []
 
-            for search_path in search_paths:
-                tables_dir = self.repo_path / search_path
-                if not tables_dir.exists():
-                    continue
-
-                # Try each search pattern in order
-                for pattern in search_patterns:
+            # Try each search pattern in order
+            for pattern in search_patterns:
+                for tables_dir in tables_dirs:
                     for file_path in tables_dir.glob(pattern):
                         if not self._is_path_allowed(file_path):
                             continue
@@ -775,7 +960,7 @@ class ClaudeAgent:
 
     def __init__(self, repo_path: str, selected_projects: Dict[str, List[str]] = None):
         self.repo_path = repo_path
-        self.selected_projects = selected_projects or {"client": [], "database": [], "businessLogic": []}
+        self.selected_projects = selected_projects or {"projects": [], "database": []}
         self.tools = RepositoryTools(repo_path, selected_projects)
         self.conversation_history = []
         self.available_tools = self._register_tools()
@@ -1244,62 +1429,128 @@ class ConnectionManager:
         })
     
     def discover_repository_structure(self, repo_path: str) -> dict:
-        """Dynamically discover the actual repository structure"""
+        """Dynamically discover ANY repository structure (uses cached startup discovery if available)"""
+        # Use cached structure if available and matches the repo path
+        global INITIAL_REPO_STRUCTURE
+        if INITIAL_REPO_STRUCTURE and repo_path == DEFAULT_REPO_PATH:
+            logger.info("Using cached repository structure from startup")
+            return INITIAL_REPO_STRUCTURE
+
+        # Otherwise, discover on-demand (same logic as startup)
         base_path = Path(repo_path)
         structure = {
-            "client": [],
-            "businessLogic": [],
+            "solutions": [],
+            "projects": [],
             "database": []
         }
 
-        # Discover Client projects
-        client_path = base_path / "Client"
-        if client_path.exists():
-            for item in sorted(client_path.iterdir()):
-                if item.is_dir() and not item.name.startswith('.'):
-                    structure["client"].append({
-                        "name": item.name,
-                        "path": f"Client/{item.name}",
-                        "display": item.name
-                    })
+        logger.info(f"Discovering structure for repository: {repo_path}")
 
-        # Discover BusinessLogic projects
-        bl_path = base_path / "BusinessLogic"
-        if bl_path.exists():
-            for item in sorted(bl_path.iterdir()):
-                if item.is_dir() and not item.name.startswith('.') and item.name != "packages":
-                    structure["businessLogic"].append({
-                        "name": item.name,
-                        "path": f"BusinessLogic/{item.name}",
-                        "display": item.name
-                    })
+        # Find all .sln files and parse them
+        sln_files = list(base_path.rglob("*.sln"))
+        ignored_dirs = {"node_modules", ".git", "bin", "obj", "packages"}
 
-        # Discover Database structure (schemas)
-        db_path = base_path / "AB5Database" / "AB5Database"
-        if db_path.exists():
-            for schema in sorted(db_path.iterdir()):
-                if schema.is_dir() and not schema.name.startswith('.') and schema.name not in ["bin", "obj", "packages"]:
-                    # Check for Tables, Views, Stored Procedures, Functions
-                    for subitem in ["Tables", "Views", "Stored Procedures", "Functions"]:
-                        sub_path = schema / subitem
-                        if sub_path.exists():
-                            structure["database"].append({
-                                "name": f"{schema.name}_{subitem.replace(' ', '')}",
-                                "path": f"AB5Database/AB5Database/{schema.name}/{subitem}",
-                                "display": f"{schema.name} / {subitem}"
-                            })
+        for sln_file in sln_files[:30]:
+            if any(ignored in sln_file.parts for ignored in ignored_dirs):
+                continue
+
+            solution_projects = []
+            try:
+                content = sln_file.read_text(encoding='utf-8', errors='ignore')
+                import re
+                project_pattern = re.compile(r'Project\("[^"]+"\)\s*=\s*"([^"]+)"\s*,\s*"([^"]+)"', re.IGNORECASE)
+                for match in project_pattern.finditer(content):
+                    proj_name = match.group(1)
+                    proj_path = match.group(2)
+
+                    if not proj_path.endswith(('.csproj', '.vbproj', '.sqlproj', '.vcxproj')):
+                        continue
+
+                    full_proj_path = sln_file.parent / proj_path
+                    try:
+                        rel_proj_path = full_proj_path.relative_to(base_path)
+                        solution_projects.append({
+                            "name": proj_name,
+                            "path": str(rel_proj_path.parent),
+                            "file": str(rel_proj_path),
+                            "display": proj_name
+                        })
+                    except ValueError:
+                        pass
+
+            except Exception as e:
+                logger.debug(f"Error parsing solution {sln_file.name}: {e}")
+
+            structure["solutions"].append({
+                "name": sln_file.stem,
+                "path": str(sln_file.relative_to(base_path)),
+                "display": f"📦 {sln_file.stem}",
+                "projects": solution_projects
+            })
+
+        # Find orphaned projects
+        all_solution_project_paths = set()
+        for solution in structure["solutions"]:
+            for proj in solution["projects"]:
+                all_solution_project_paths.add(proj["path"])
+
+        for proj_file in base_path.rglob("*.*proj"):
+            if any(ignored in proj_file.parts for ignored in ignored_dirs):
+                continue
+
+            project_dir = proj_file.parent
+            rel_path = str(project_dir.relative_to(base_path))
+
+            if rel_path not in all_solution_project_paths:
+                structure["projects"].append({
+                    "name": project_dir.name,
+                    "path": rel_path,
+                    "display": f"{project_dir.name} (orphaned)",
+                    "type": "orphaned"
+                })
+
+        # Discover Database structures
+        sql_patterns = ["Tables", "Views", "Stored Procedures", "Functions", "StoredProcedures"]
+        for sql_dir_pattern in sql_patterns:
+            for sql_dir in base_path.rglob(sql_dir_pattern):
+                if sql_dir.is_dir() and not any(ignored in sql_dir.parts for ignored in ignored_dirs):
+                    rel_path = sql_dir.relative_to(base_path)
+                    schema_name = sql_dir.parent.name if sql_dir.parent != base_path else "root"
+
+                    if any(sql_dir.glob("*.sql")):
+                        structure["database"].append({
+                            "name": f"{schema_name}_{sql_dir.name.replace(' ', '')}",
+                            "path": str(rel_path),
+                            "display": f"{schema_name} / {sql_dir.name}",
+                            "type": "database"
+                        })
+
+        structure["solutions"].sort(key=lambda x: x["name"])
+        structure["projects"].sort(key=lambda x: x["name"])
+        structure["database"].sort(key=lambda x: x["display"])
+
+        logger.info(f"Discovered: {len(structure['solutions'])} solutions, "
+                   f"{len(structure['projects'])} orphaned projects, "
+                   f"{len(structure['database'])} database schemas")
 
         return structure
 
     async def initialize_agent(self, websocket: WebSocket, message: dict):
         """Initialize an agent for a repository"""
-        repo_path = message.get('repo_path')
-        selected_projects = message.get('selected_projects', {"client": [], "database": [], "businessLogic": []})
+        repo_path = message.get('repo_path') or DEFAULT_REPO_PATH
+        selected_projects = message.get('selected_projects', {"projects": [], "database": []})
 
-        if not repo_path or not Path(repo_path).exists():
+        if not repo_path:
             await self.send_json(websocket, {
                 'type': 'error',
-                'message': 'Invalid repository path'
+                'message': 'No repository path configured. Please restart Medicloud AI and provide a repository path.'
+            })
+            return
+
+        if not Path(repo_path).exists():
+            await self.send_json(websocket, {
+                'type': 'error',
+                'message': f'Repository path does not exist: {repo_path}'
             })
             return
 
@@ -1310,12 +1561,17 @@ class ConnectionManager:
         # Get initial structure
         structure = await agent.tools.analyze_structure()
 
-        # DYNAMICALLY discover project structure
+        # Get repository structure (uses cached startup discovery if available)
         project_structure = self.discover_repository_structure(repo_path)
 
-        logger.info(f"Discovered structure: {len(project_structure['client'])} client projects, "
-                   f"{len(project_structure['businessLogic'])} business logic projects, "
-                   f"{len(project_structure['database'])} database items")
+        # Count total projects (in solutions + orphaned)
+        total_projects = len(project_structure.get('projects', []))
+        for solution in project_structure.get('solutions', []):
+            total_projects += len(solution.get('projects', []))
+
+        logger.info(f"Using structure: {len(project_structure['solutions'])} solutions, "
+                   f"{total_projects} total projects, "
+                   f"{len(project_structure['database'])} database schemas")
 
         await self.send_json(websocket, {
             'type': 'initialized',
@@ -1328,7 +1584,7 @@ class ConnectionManager:
     async def update_agent_context(self, websocket: WebSocket, message: dict):
         """Update the context filtering for an existing agent"""
         repo_path = message.get('repo_path')
-        selected_projects = message.get('selected_projects', {"client": [], "database": [], "businessLogic": []})
+        selected_projects = message.get('selected_projects', {"projects": [], "database": []})
 
         if repo_path not in self.agents:
             await self.send_json(websocket, {
